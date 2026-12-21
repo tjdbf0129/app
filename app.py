@@ -4,15 +4,14 @@ import requests
 import streamlit as st
 import pandas as pd
 
-# 페이지 기본 설정 (깔끔한 화이트 테마)
 st.set_page_config(page_title="실시간 이동 최적화", layout="centered")
 
 st.markdown("""
 <style>
-    .block-container { padding-top: 2rem; max-width: 720px; }
-    .metric-card {
+    .block-container { padding-top: 1.5rem; max-width: 520px; }
+    .result-card {
         border: 1px solid #E5E7EB;
-        border-radius: 10px;
+        border-radius: 12px;
         padding: 14px 16px;
         margin-bottom: 10px;
         background-color: #FFFFFF;
@@ -21,17 +20,17 @@ st.markdown("""
         border: 2px solid #2563EB;
         background-color: #F8FAFC;
     }
-    .tag {
+    .badge {
         display: inline-block;
         padding: 2px 8px;
         border-radius: 999px;
-        font-size: 12px;
+        font-size: 11px;
         font-weight: 600;
         background-color: #EFF6FF;
         color: #1D4ED8;
         margin-right: 6px;
     }
-    .warn-tag {
+    .badge-warn {
         background-color: #FEF2F2;
         color: #B91C1C;
     }
@@ -39,25 +38,50 @@ st.markdown("""
 """, unsafe_allow_html=True)
 
 # ---------------------------------------------------------
-# TAGO API 호출 함수
+# 유틸리티: 거리 계산(하버사인) & 장소 검색(OpenStreetMap)
+# ---------------------------------------------------------
+def haversine_km(lat1, lon1, lat2, lon2):
+    R = 6371.0
+    p1, p2 = math.radians(lat1), math.radians(lat2)
+    dp = math.radians(lat2 - lat1)
+    dl = math.radians(lon2 - lon1)
+    a = math.sin(dp / 2) ** 2 + math.cos(p1) * math.cos(p2) * math.sin(dl / 2) ** 2
+    return R * 2 * math.atan2(math.sqrt(a), math.sqrt(1 - a))
+
+@st.cache_data(ttl=300)
+def search_places(query: str):
+    url = "https://nominatim.openstreetmap.org/search"
+    params = {
+        "q": query,
+        "format": "json",
+        "countrycodes": "kr",
+        "limit": 6,
+        "accept-language": "ko",
+    }
+    headers = {"User-Agent": "SmartMobilityApp/1.0"}
+    res = requests.get(url, params=params, headers=headers, timeout=8)
+    res.raise_for_status()
+    return res.json()
+
+# ---------------------------------------------------------
+# TAGO API: 좌표 기반 주변 정류장 & 실시간 버스 ETA
 # ---------------------------------------------------------
 def get_clean_key(raw_key: str) -> str:
     return urllib.parse.unquote(raw_key.strip())
 
-def search_bus_stops(api_key: str, city_code: str, stop_name: str):
-    url = "https://apis.data.go.kr/1613000/BusSttnInfoInqireService/getSttnNoList"
+def get_nearby_stops(api_key: str, lat: float, lon: float):
+    url = "https://apis.data.go.kr/1613000/BusSttnInfoInqireService/getCrdntPrxmtSttnList"
     params = {
         "serviceKey": get_clean_key(api_key),
-        "cityCode": city_code,
-        "nodeNm": stop_name,
-        "numOfRows": 20,
+        "gpsLati": lat,
+        "gpsLong": lon,
+        "numOfRows": 10,
         "pageNo": 1,
         "_type": "json",
     }
     res = requests.get(url, params=params, timeout=10)
     res.raise_for_status()
-    data = res.json()
-    items = data.get("response", {}).get("body", {}).get("items", "")
+    items = res.json().get("response", {}).get("body", {}).get("items", "")
     if not items:
         return []
     item_list = items.get("item", [])
@@ -69,260 +93,312 @@ def get_realtime_arrivals(api_key: str, city_code: str, node_id: str):
         "serviceKey": get_clean_key(api_key),
         "cityCode": city_code,
         "nodeId": node_id,
-        "numOfRows": 30,
+        "numOfRows": 20,
         "pageNo": 1,
         "_type": "json",
     }
     res = requests.get(url, params=params, timeout=10)
     res.raise_for_status()
-    data = res.json()
-    items = data.get("response", {}).get("body", {}).get("items", "")
+    items = res.json().get("response", {}).get("body", {}).get("items", "")
     if not items:
         return []
     item_list = items.get("item", [])
     arrivals = [item_list] if isinstance(item_list, dict) else item_list
-    # 도착 예정 시간(초) 기준 오름차순 정렬
     return sorted(arrivals, key=lambda x: int(x.get("arrtime", 99999)))
 
 # ---------------------------------------------------------
-# 지쿠(GCOO) 요금 계산 함수 (스탠다드 기준)
+# 지쿠(GCOO) 요금제 최적화 (스탠다드 기준)
 # ---------------------------------------------------------
-def calc_gcoo_best_plan(dist_km: float, speed_kmh: float, is_night: bool = False):
-    unlock_fee = 1200 if is_night else 800
+def calc_gcoo(dist_km: float, speed_kmh: float, is_night: bool = False):
+    unlock = 1200 if is_night else 800
     ride_min = (dist_km / speed_kmh) * 60
-
-    # 분당 요금제: 잠금해제 + 분당 180원
-    time_plan_cost = unlock_fee + math.ceil(ride_min) * 180
-    # 거리 우선 요금제: 잠금해제 + 100m당 80원 + 분당 30원
-    dist_plan_cost = unlock_fee + math.ceil(dist_km * 10) * 80 + math.ceil(ride_min) * 30
-
-    if time_plan_cost <= dist_plan_cost:
-        best_plan = "분당 요금제"
-        best_cost = time_plan_cost
-        saved = dist_plan_cost - time_plan_cost
-    else:
-        best_plan = "거리 우선 요금제"
-        best_cost = dist_plan_cost
-        saved = time_plan_cost - dist_plan_cost
-
-    return {
-        "ride_min": ride_min,
-        "best_plan": best_plan,
-        "best_cost": best_cost,
-        "saved": saved,
-        "time_cost": time_plan_cost,
-        "dist_cost": dist_plan_cost,
-    }
+    time_cost = unlock + math.ceil(ride_min) * 180
+    dist_cost = unlock + math.ceil(dist_km * 10) * 80 + math.ceil(ride_min) * 30
+    if time_cost <= dist_cost:
+        return ride_min, "분당 요금제", time_cost, dist_cost - time_cost
+    return ride_min, "거리 우선 요금제", dist_cost, time_cost - dist_cost
 
 # ---------------------------------------------------------
-# 사이드바: 1회 설정 (API 키 & 개인 속도)
+# 세션 상태 초기화
 # ---------------------------------------------------------
+for key, default in [
+    ("origin", None),
+    ("dest", None),
+    ("search_mode", None),
+]:
+    if key not in st.session_state:
+        st.session_state[key] = default
+
+# 사이드바: 개인 속도 및 API 설정
 with st.sidebar:
-    st.subheader("기본 설정")
+    st.subheader("설정")
     default_key = st.secrets.get("TAGO_API_KEY", "") if hasattr(st, "secrets") else ""
-    api_key = st.text_input("TAGO 인증키 (공공데이터포털)", value=default_key, type="password")
-
-    st.divider()
-    st.subheader("내 이동 기준")
-    walk_speed = st.slider("내 평균 걸음 속도 (km/h)", 3.0, 7.0, 4.2, 0.1,
-                           help="일반 성인 평균은 4.2 km/h입니다. 측정 전에는 기본값을 사용하세요.")
-    gcoo_speed = st.slider("지쿠 예상 평균 속도 (km/h)", 8.0, 22.0, 14.0, 0.5,
-                           help="신호 대기 포함 평균 속도. 11.25 km/h 초과 시 분당 요금제가 유리합니다.")
+    api_key = st.text_input("TAGO 인증키", value=default_key, type="password")
+    walk_speed = st.slider("내 걸음 속도 (km/h)", 3.0, 7.0, 4.2, 0.1)
+    gcoo_speed = st.slider("지쿠 평균 속도 (km/h)", 8.0, 22.0, 14.0, 0.5)
     is_night = st.checkbox("심야 시간대 (잠금해제 1,200원)", value=False)
-    transit_fare = st.number_input("대중교통 기본 요금 (원)", value=1500, step=50)
+    transit_fare = st.number_input("대중교통 요금 (원)", value=1500, step=50)
 
 # ---------------------------------------------------------
-# 메인 화면
+# 화면 3: 출발지 / 도착지 관련 검색어 선택 화면
 # ---------------------------------------------------------
-st.title("실시간 버스 ETA · 지쿠 비교")
-st.caption("실시간 버스 도착 시간과 내 걸음 속도, 지쿠 요금제를 바탕으로 실제 시간과 비용을 비교합니다.")
+if st.session_state.search_mode in ("origin", "dest"):
+    target_label = "출발지" if st.session_state.search_mode == "origin" else "도착지"
+    col_back, col_title = st.columns([1, 4])
+    with col_back:
+        if st.button("← 뒤로"):
+            st.session_state.search_mode = None
+            st.rerun()
+    with col_title:
+        st.subheader(f"{target_label} 검색")
 
-# 1. 정류장 검색 & 실시간 버스 조회
-CITY_CODES = {
-    "인천광역시 (23)": "23",
-    "경기도 (31)": "31",
-    "부산광역시 (21)": "21",
-    "대구광역시 (22)": "22",
-    "대전광역시 (25)": "25",
-    "광주광역시 (24)": "24",
-    "직접 입력": "CUSTOM",
-}
-
-col1, col2 = st.columns([1, 2])
-with col1:
-    city_label = st.selectbox("지역 선택", list(CITY_CODES.keys()), index=0)
-    if CITY_CODES[city_label] == "CUSTOM":
-        city_code = st.text_input("도시 코드 입력", value="23")
-    else:
-        city_code = CITY_CODES[city_label]
-with col2:
-    stop_query = st.text_input("출발 정류장 이름", placeholder="예: 부평역, 삼산체육관")
-
-if "stops" not in st.session_state:
-    st.session_state.stops = []
-if "arrivals" not in st.session_state:
-    st.session_state.arrivals = []
-
-if st.button("정류장 검색", use_container_width=True):
-    if not api_key:
-        st.error("왼쪽 사이드바에 공공데이터포털 TAGO 인증키를 입력해 주세요.")
-    elif not stop_query.strip():
-        st.warning("정류장 이름을 입력해 주세요.")
-    else:
+    query = st.text_input(
+        f"{target_label} 입력",
+        placeholder="예: 부평역, 삼산체육관, 부평고등학교",
+        label_visibility="collapsed",
+    )
+    if query.strip():
         try:
-            st.session_state.stops = search_bus_stops(api_key, city_code, stop_query.strip())
-            st.session_state.arrivals = []
-            if not st.session_state.stops:
-                st.info("검색된 정류장이 없습니다. 정류장 이름 일부만 입력해 보세요.")
+            results = search_places(query.strip())
+            if not results:
+                st.info("관련 검색어가 없습니다. 동 이름이나 역 이름으로 검색해 보세요.")
+            else:
+                st.caption("관련 검색어 중 선택하세요")
+                for idx, item in enumerate(results):
+                    short_name = item.get("display_name", "").split(",")[0]
+                    full_addr = item.get("display_name", "")
+                    if st.button(f"{short_name}\n({full_addr[:42]}...)", key=f"res_{idx}", use_container_width=True):
+                        st.session_state[st.session_state.search_mode] = {
+                            "name": short_name,
+                            "lat": float(item["lat"]),
+                            "lon": float(item["lon"]),
+                        }
+                        st.session_state.search_mode = None
+                        st.rerun()
         except Exception as e:
-            st.error(f"정류장 조회 실패: {e}")
-
-selected_bus_eta_min = None
-selected_bus_name = None
-
-if st.session_state.stops:
-    stop_options = {
-        f"{s.get('nodenm')} (정류소번호: {s.get('nodeno', '-')})": s.get("nodeid")
-        for s in st.session_state.stops
-    }
-    chosen_stop_label = st.selectbox("정류장 선택", list(stop_options.keys()))
-    chosen_node_id = stop_options[chosen_stop_label]
-
-    if st.button("실시간 버스 도착 정보 불러오기", type="primary", use_container_width=True):
-        try:
-            st.session_state.arrivals = get_realtime_arrivals(api_key, city_code, chosen_node_id)
-            if not st.session_state.arrivals:
-                st.info("현재 이 정류장에 도착 예정인 버스가 없습니다.")
-        except Exception as e:
-            st.error(f"실시간 도착 정보 조회 실패: {e}")
-
-if st.session_state.arrivals:
-    bus_options = {}
-    for a in st.session_state.arrivals:
-        route = a.get("routeno", "?")
-        sec = int(a.get("arrtime", 0))
-        prev = a.get("arrprevstationcnt", "?")
-        mins, rem_sec = divmod(sec, 60)
-        label = f"{route}번 — {mins}분 {rem_sec}초 후 도착 ({prev}정거장 전)"
-        bus_options[label] = (route, sec / 60.0)
-
-    chosen_bus_label = st.selectbox("비교할 실시간 버스 선택", list(bus_options.keys()))
-    selected_bus_name, selected_bus_eta_min = bus_options[chosen_bus_label]
-
-st.divider()
-
-# 2. 구간 거리 및 옵션 입력
-st.subheader("이동 구간 설정")
-include_gcoo = st.toggle("지쿠(GCOO) 포함하여 비교하기", value=True)
-
-c1, c2, c3 = st.columns(3)
-with c1:
-    dist_to_stop_km = st.number_input("정류장까지 거리 (km)", min_value=0.05, max_value=5.0, value=0.45, step=0.05)
-with c2:
-    bus_ride_min = st.number_input("버스 탑승 시간 (분)", min_value=1, max_value=120, value=14, step=1)
-with c3:
-    total_direct_km = st.number_input("목적지 직선/자전거 거리 (km)", min_value=0.3, max_value=20.0, value=3.2, step=0.1)
-
-dest_walk_min = st.number_input("하차 후 목적지까지 도보 시간 (분)", min_value=0, max_value=60, value=3, step=1)
+            st.error(f"검색 중 오류가 발생했습니다: {e}")
 
 # ---------------------------------------------------------
-# 3. 실시간 비교 결과 계산
+# 화면 1 & 화면 2: 메인 화면
 # ---------------------------------------------------------
-if selected_bus_eta_min is not None:
-    st.divider()
-    st.subheader("비교 결과")
+else:
+    both_ready = st.session_state.origin is not None and st.session_state.dest is not None
 
-    walk_to_stop_min = (dist_to_stop_km / walk_speed) * 60
-    can_catch_by_walk = walk_to_stop_min <= selected_bus_eta_min
+    with st.container(border=True):
+        if both_ready:
+            c_in, c_swap = st.columns([5, 1])
+            with c_in:
+                if st.button(f"출발지 : {st.session_state.origin['name']}", use_container_width=True):
+                    st.session_state.search_mode = "origin"
+                    st.rerun()
+                if st.button(f"도착지 : {st.session_state.dest['name']}", use_container_width=True):
+                    st.session_state.search_mode = "dest"
+                    st.rerun()
+            with c_swap:
+                st.write("")
+                if st.button("⇅", help="출발지·도착지 교환", use_container_width=True):
+                    st.session_state.origin, st.session_state.dest = st.session_state.dest, st.session_state.origin
+                    st.rerun()
+        else:
+            orig_text = f"출발지 : {st.session_state.origin['name']}" if st.session_state.origin else "출발지 입력"
+            dest_text = f"도착지 : {st.session_state.dest['name']}" if st.session_state.dest else "도착지 입력"
+            if st.button(orig_text, use_container_width=True):
+                st.session_state.search_mode = "origin"
+                st.rerun()
+            if st.button(dest_text, use_container_width=True):
+                st.session_state.search_mode = "dest"
+                st.rerun()
 
-    results = []
+    # 화면 1: 지도 표시
+    if not both_ready:
+        points = []
+        if st.session_state.origin:
+            points.append({"lat": st.session_state.origin["lat"], "lon": st.session_state.origin["lon"]})
+        if st.session_state.dest:
+            points.append({"lat": st.session_state.dest["lat"], "lon": st.session_state.dest["lon"]})
+        if not points:
+            points = [{"lat": 37.5070, "lon": 126.7218}]
+        st.map(pd.DataFrame(points), zoom=13)
+        st.caption("출발지와 도착지를 모두 입력하면 실시간 이동 비교 결과가 표시됩니다.")
 
-    # (1) 도보 + 실시간 버스
-    if can_catch_by_walk:
-        wait_min = selected_bus_eta_min - walk_to_stop_min
-        bus_total_min = selected_bus_eta_min + bus_ride_min + dest_walk_min
-        results.append({
-            "수단": f"도보 + {selected_bus_name}번 버스",
-            "총 소요 시간": round(bus_total_min, 1),
-            "실제 비용": transit_fare,
-            "상세": f"정류장 도보 {walk_to_stop_min:.1f}분 → 대기 {wait_min:.1f}분 → 탑승 {bus_ride_min}분 → 하차 도보 {dest_walk_min}분",
-            "상태": "탑승 가능"
-        })
+    # 화면 2: 실행결과창
     else:
-        results.append({
-            "수단": f"도보 + {selected_bus_name}번 버스",
-            "총 소요 시간": None,
-            "실제 비용": transit_fare,
-            "상세": f"정류장 도보 {walk_to_stop_min:.1f}분 소요 > 버스 도착 {selected_bus_eta_min:.1f}분 (지금 걸어가면 놓침)",
-            "상태": "놓침"
-        })
+        orig = st.session_state.origin
+        dest = st.session_state.dest
 
-    # (2) 지쿠 옵션 포함 시: 지쿠 단독 & 지쿠+버스 복합
-    if include_gcoo:
-        # 지쿠 단독
-        gcoo_direct = calc_gcoo_best_plan(total_direct_km, gcoo_speed, is_night)
-        results.append({
-            "수단": f"지쿠 단독 ({gcoo_direct['best_plan']})",
-            "총 소요 시간": round(gcoo_direct["ride_min"] + 1.0, 1),  # 대여/반납 1분 포함
-            "실제 비용": gcoo_direct["best_cost"],
-            "상세": f"주행 {gcoo_direct['ride_min']:.1f}분 (+대여/반납 1분) · 반대 요금제 대비 {gcoo_direct['saved']:,}원 절약",
-            "상태": "즉시 출발"
-        })
+        direct_km = max(0.2, haversine_km(orig["lat"], orig["lon"], dest["lat"], dest["lon"]) * 1.25)
 
-        # 복합 경로: 지쿠로 정류장까지 이동 후 버스 탑승
-        gcoo_to_stop = calc_gcoo_best_plan(dist_to_stop_km, gcoo_speed, is_night)
-        gcoo_access_min = gcoo_to_stop["ride_min"] + 1.0
-        if gcoo_access_min <= selected_bus_eta_min:
-            wait_after_gcoo = selected_bus_eta_min - gcoo_access_min
-            hybrid_total_min = selected_bus_eta_min + bus_ride_min + dest_walk_min
+        col_opt1, col_opt2 = st.columns([2, 1])
+        with col_opt1:
+            include_gcoo = st.toggle("지쿠(GCOO) 포함", value=True)
+        with col_opt2:
+            if st.button("초기화", use_container_width=True):
+                st.session_state.origin = None
+                st.session_state.dest = None
+                st.rerun()
+
+        with st.expander("지도에서 위치 보기", expanded=False):
+            st.map(pd.DataFrame([
+                {"lat": orig["lat"], "lon": orig["lon"]},
+                {"lat": dest["lat"], "lon": dest["lon"]},
+            ]))
+
+        # 출발지 & 도착지 주변 정류장 조회
+        bus_eta_min = None
+        bus_name = None
+        orig_stop_dist_km = 0.35
+        dest_stop_dist_km = 0.35
+        bus_ride_km = direct_km
+
+        if api_key:
+            try:
+                orig_stops = get_nearby_stops(api_key, orig["lat"], orig["lon"])
+                dest_stops = get_nearby_stops(api_key, dest["lat"], dest["lon"])
+
+                chosen_orig_stop = None
+                chosen_dest_stop = None
+
+                c_s1, c_s2 = st.columns(2)
+                with c_s1:
+                    if orig_stops:
+                        o_map = {
+                            f"{s.get('nodenm')} ({haversine_km(orig['lat'], orig['lon'], float(s['gpslati']), float(s['gpslong']))*1000:.0f}m)": s
+                            for s in orig_stops
+                        }
+                        o_label = st.selectbox("승차 정류장 (출발지)", list(o_map.keys()))
+                        chosen_orig_stop = o_map[o_label]
+                        orig_stop_dist_km = max(
+                            0.05,
+                            haversine_km(orig["lat"], orig["lon"], float(chosen_orig_stop["gpslati"]), float(chosen_orig_stop["gpslong"])) * 1.2
+                        )
+                    else:
+                        st.info("출발지 주변 정류장 없음")
+
+                with c_s2:
+                    if dest_stops:
+                        d_map = {
+                            f"{s.get('nodenm')} ({haversine_km(dest['lat'], dest['lon'], float(s['gpslati']), float(s['gpslong']))*1000:.0f}m)": s
+                            for s in dest_stops
+                        }
+                        d_label = st.selectbox("하차 정류장 (도착지)", list(d_map.keys()))
+                        chosen_dest_stop = d_map[d_label]
+                        dest_stop_dist_km = max(
+                            0.05,
+                            haversine_km(dest["lat"], dest["lon"], float(chosen_dest_stop["gpslati"]), float(chosen_dest_stop["gpslong"])) * 1.2
+                        )
+                    else:
+                        st.info("도착지 주변 정류장 없음")
+
+                # 승차 정류장 ↔ 하차 정류장 실제 버스 이동 거리 계산
+                if chosen_orig_stop and chosen_dest_stop:
+                    bus_ride_km = max(
+                        0.2,
+                        haversine_km(
+                            float(chosen_orig_stop["gpslati"]), float(chosen_orig_stop["gpslong"]),
+                            float(chosen_dest_stop["gpslati"]), float(chosen_dest_stop["gpslong"])
+                        ) * 1.25
+                    )
+
+                if chosen_orig_stop:
+                    arrivals = get_realtime_arrivals(api_key, str(chosen_orig_stop["citycode"]), str(chosen_orig_stop["nodeid"]))
+                    if arrivals:
+                        bus_map = {}
+                        for a in arrivals:
+                            sec = int(a.get("arrtime", 0))
+                            m, s_rem = divmod(sec, 60)
+                            label = f"{a.get('routeno')}번 — {m}분 {s_rem}초 후 도착 ({a.get('arrprevstationcnt')}정거장 전)"
+                            bus_map[label] = (a.get("routeno"), sec / 60.0)
+                        chosen_bus = st.selectbox("실시간 버스 선택", list(bus_map.keys()))
+                        bus_name, bus_eta_min = bus_map[chosen_bus]
+                    else:
+                        st.info("승차 정류장에 현재 도착 예정인 버스가 없습니다.")
+            except Exception as e:
+                st.warning(f"실시간 버스 조회 오류: {e}")
+        else:
+            st.warning("사이드바 또는 Secrets에 TAGO 인증키를 넣으면 실시간 버스 ETA가 자동 연동됩니다.")
+
+        # 비교 결과 계산
+        results = []
+        est_bus_ride_min = max(2.0, (bus_ride_km / 18.0) * 60)
+        dest_walk_min = (dest_stop_dist_km / walk_speed) * 60
+
+        # 1) 도보 + 실시간 버스 + 하차 도보
+        if bus_eta_min is not None:
+            walk_to_stop_min = (orig_stop_dist_km / walk_speed) * 60
+            if walk_to_stop_min <= bus_eta_min:
+                wait_min = bus_eta_min - walk_to_stop_min
+                total_min = bus_eta_min + est_bus_ride_min + dest_walk_min
+                results.append({
+                    "수단": f"도보 + {bus_name}번 버스",
+                    "시간": round(total_min, 1),
+                    "비용": transit_fare,
+                    "상태": "탑승 가능",
+                    "상세": f"승차 도보 {walk_to_stop_min:.1f}분 → 대기 {wait_min:.1f}분 → 탑승 약 {est_bus_ride_min:.0f}분 → 하차 도보 {dest_walk_min:.1f}분",
+                })
+            else:
+                results.append({
+                    "수단": f"도보 + {bus_name}번 버스",
+                    "시간": None,
+                    "비용": transit_fare,
+                    "상태": "놓침",
+                    "상세": f"승차 도보 {walk_to_stop_min:.1f}분 > 버스 도착 {bus_eta_min:.1f}분 (지금 걸어가면 놓침)",
+                })
+
+        # 2) 지쿠 단독 & 복합 경로
+        if include_gcoo:
+            ride_min, plan, cost, saved = calc_gcoo(direct_km, gcoo_speed, is_night)
             results.append({
-                "수단": f"복합 (지쿠 + {selected_bus_name}번 버스)",
-                "총 소요 시간": round(hybrid_total_min, 1),
-                "실제 비용": gcoo_to_stop["best_cost"] + transit_fare,
-                "상세": f"지쿠 {gcoo_access_min:.1f}분({gcoo_to_stop['best_cost']:,}원) → 대기 {wait_after_gcoo:.1f}분 → 버스 {bus_ride_min}분",
-                "상태": "놓칠 버스 탑승 가능" if not can_catch_by_walk else "탑승 가능"
+                "수단": f"지쿠 단독 ({plan})",
+                "시간": round(ride_min + 1.0, 1),
+                "비용": cost,
+                "상태": "즉시 출발",
+                "상세": f"약 {direct_km:.1f}km 주행 {ride_min:.1f}분 · 반대 요금제 대비 {saved:,}원 절약",
             })
 
-    # (3) 완전 도보
-    full_walk_min = (total_direct_km / walk_speed) * 60
-    results.append({
-        "수단": "도보 단독",
-        "총 소요 시간": round(full_walk_min, 1),
-        "실제 비용": 0,
-        "상세": f"내 걸음 속도({walk_speed} km/h) 기준 {total_direct_km} km 이동",
-        "상태": "무료"
-    })
+            if bus_eta_min is not None:
+                g_min, g_plan, g_cost, _ = calc_gcoo(orig_stop_dist_km, gcoo_speed, is_night)
+                if g_min + 1.0 <= bus_eta_min:
+                    wait_after = bus_eta_min - (g_min + 1.0)
+                    results.append({
+                        "수단": f"복합 (지쿠 + {bus_name}번 버스)",
+                        "시간": round(bus_eta_min + est_bus_ride_min + dest_walk_min, 1),
+                        "비용": g_cost + transit_fare,
+                        "상태": "탑승 가능",
+                        "상세": f"승차 지쿠 {g_min+1:.1f}분({g_cost:,}원) → 대기 {wait_after:.1f}분 → 버스 약 {est_bus_ride_min:.0f}분 → 하차 도보 {dest_walk_min:.1f}분",
+                    })
 
-    # 가장 빠른 수단 찾기
-    valid_times = [r["총 소요 시간"] for r in results if r["총 소요 시간"] is not None]
-    fastest_time = min(valid_times) if valid_times else None
+        # 3) 도보 단독
+        full_walk_min = (direct_km / walk_speed) * 60
+        results.append({
+            "수단": "도보 단독",
+            "시간": round(full_walk_min, 1),
+            "비용": 0,
+            "상태": "무료",
+            "상세": f"내 걸음 속도({walk_speed} km/h) 기준 약 {direct_km:.1f}km",
+        })
 
-    for r in results:
-        is_best = (r["총 소요 시간"] == fastest_time)
-        card_class = "metric-card best-card" if is_best else "metric-card"
-        tag_class = "tag warn-tag" if r["상태"] == "놓침" else "tag"
-        time_str = f"{r['총 소요 시간']}분" if r["총 소요 시간"] is not None else "탑승 불가"
+        # 결과 카드 렌더링
+        valid_times = [r["시간"] for r in results if r["시간"] is not None]
+        best_time = min(valid_times) if valid_times else None
 
-        st.markdown(f"""
-        <div class="{card_class}">
-            <div style="display:flex; justify-content:space-between; align-items:center;">
-                <div>
-                    <span class="{tag_class}">{r['상태']}</span>
-                    <strong>{r['수단']}</strong>
+        for r in results:
+            is_best = r["시간"] == best_time
+            card_cls = "result-card best-card" if is_best else "result-card"
+            badge_cls = "badge badge-warn" if r["상태"] == "놓침" else "badge"
+            time_txt = f"{r['시간']}분" if r["시간"] is not None else "탑승 불가"
+
+            st.markdown(f"""
+            <div class="{card_cls}">
+                <div style="display:flex; justify-content:space-between; align-items:center;">
+                    <div>
+                        <span class="{badge_cls}">{r['상태']}</span>
+                        <strong>{r['수단']}</strong>
+                    </div>
+                    <div>
+                        <strong style="font-size:17px; color:#111827;">{time_txt}</strong>
+                        <span style="margin-left:8px; font-size:14px; font-weight:600; color:#2563EB;">{r['비용']:,}원</span>
+                    </div>
                 </div>
-                <div style="text-align:right;">
-                    <span style="font-size:18px; font-weight:700; color:#111827;">{time_str}</span>
-                    <span style="margin-left:10px; font-size:15px; color:#2563EB; font-weight:600;">{r['실제 비용']:,}원</span>
-                </div>
+                <div style="margin-top:6px; font-size:12px; color:#4B5563;">{r['상세']}</div>
             </div>
-            <div style="margin-top:6px; font-size:13px; color:#4B5563;">{r['상세']}</div>
-        </div>
-        """, unsafe_allow_html=True)
-
-    if include_gcoo:
-        if gcoo_speed > 11.25:
-            st.caption(f"요금제 팁: 현재 예상 속도({gcoo_speed} km/h)가 손익분기 속도(11.25 km/h)보다 빠르므로 **분당 요금제**가 유리합니다.")
-        else:
-            st.caption(f"요금제 팁: 현재 예상 속도({gcoo_speed} km/h)가 손익분기 속도(11.25 km/h) 이하이므로 **거리 우선 요금제**가 유리합니다.")
-else:
-    st.info("위에서 출발 정류장을 검색하고 실시간 버스를 선택하면, 즉시 시간·비용 비교 결과가 표시됩니다.")
+            """, unsafe_allow_html=True)
