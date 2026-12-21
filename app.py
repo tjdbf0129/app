@@ -37,6 +37,15 @@ st.markdown("""
         background-color: #FEF2F2;
         color: #B91C1C;
     }
+    .route-path {
+        margin-top: 8px;
+        padding: 8px 10px;
+        background-color: #F3F4F6;
+        border-radius: 8px;
+        font-size: 12.5px;
+        color: #1F2937;
+        line-height: 1.5;
+    }
     .sub-info {
         font-size: 12px;
         color: #6B7280;
@@ -232,7 +241,6 @@ def get_nearby_stops(api_key: str, lat: float, lon: float):
 
 @st.cache_data(ttl=600)
 def get_stop_route_numbers(api_key: str, city_code: str, node_id: str):
-    """특정 정류장을 경유하는 버스 번호 집합 반환"""
     url = "https://apis.data.go.kr/1613000/BusSttnInfoInqireService/getSttnThrghRouteList"
     params = {
         "serviceKey": get_clean_key(api_key),
@@ -374,8 +382,9 @@ with st.sidebar:
 # ---------------------------------------------------------
 @st.fragment(run_every=1)
 def render_live_comparison(
-    transit_mode, direct_km, bus_ride_km, orig_stop_dist_km, dest_stop_dist_km,
-    subway_ride_km, orig_sub_dist_km, dest_sub_dist_km, orig_sub_name,
+    transit_mode, orig_name, dest_name, direct_km,
+    bus_ride_km, orig_stop_dist_km, dest_stop_dist_km, orig_stop_name, dest_stop_name,
+    subway_ride_km, orig_sub_dist_km, dest_sub_dist_km, orig_sub_name, dest_sub_name,
     include_gcoo, direct_bus_only, walk_speed, gcoo_speed, is_night, bus_fare, subway_fare, transfer_fare
 ):
     use_bus = transit_mode in ("지하철 + 버스", "버스 only")
@@ -385,9 +394,8 @@ def render_live_comparison(
     elapsed = int(time.time() - fetched_at) if fetched_at else 0
 
     bus_eta_min, bus_name = None, None
-    sub_eta_min, sub_label = None, None
+    sub_eta_min, sub_route = None, None
 
-    # 도착지 경유 노선으로 직통 버스 필터링
     if use_bus and st.session_state.bus_cache:
         dest_routes = st.session_state.dest_route_nos
         if direct_bus_only and dest_routes:
@@ -423,7 +431,7 @@ def render_live_comparison(
             m, s_rem = divmod(rem_sec, 60)
             t_str = f"{m}분 {s_rem:02d}초 후" if rem_sec > 0 else s["msg"]
             label = f"[{s['route']}] {s['title']} — {t_str}"
-            sub_map[idx] = (label, f"{s['route']} ({orig_sub_name}역)", rem_sec / 60.0)
+            sub_map[idx] = (label, s["route"], rem_sec / 60.0)
         s_title = "실시간 지하철" if st.session_state.subway_source == "live" else "지하철 (배차 간격 기준)"
         s_idx = st.selectbox(
             s_title,
@@ -431,7 +439,7 @@ def render_live_comparison(
             format_func=lambda i: sub_map[i][0],
             key="live_sub_select",
         )
-        _, sub_label, sub_eta_min = sub_map[s_idx]
+        _, sub_route, sub_eta_min = sub_map[s_idx]
 
     if st.session_state.fetched_kst:
         st.caption(f"조회 기준: {st.session_state.fetched_kst} (경과 {elapsed}초 · 1초마다 자동 감소)")
@@ -441,6 +449,11 @@ def render_live_comparison(
     est_sub_ride_min = max(2.0, (subway_ride_km / 32.0) * 60)
     dest_bus_walk_min = (dest_stop_dist_km / walk_speed) * 60
     dest_sub_walk_min = (dest_sub_dist_km / walk_speed) * 60
+
+    o_stop_txt = orig_stop_name or "출발 정류장"
+    d_stop_txt = dest_stop_name or "도착 정류장"
+    o_sub_txt = f"{orig_sub_name}역" if orig_sub_name else "출발역"
+    d_sub_txt = f"{dest_sub_name}역" if dest_sub_name else "도착역"
 
     # 1) 도보 + 직통 버스
     if use_bus and bus_eta_min is not None:
@@ -452,7 +465,8 @@ def render_live_comparison(
                 "시간": round(bus_eta_min + est_bus_ride_min + dest_bus_walk_min, 1),
                 "비용": bus_fare,
                 "상태": "탑승 가능",
-                "상세": f"도보 {w_min:.1f}분 → 대기 {wait:.1f}분 → 버스 약 {est_bus_ride_min:.0f}분 → 하차 도보 {dest_bus_walk_min:.1f}분",
+                "경로": f"<b>{o_stop_txt}</b> 승차 ({bus_name}번) → <b>{d_stop_txt}</b> 하차",
+                "상세": f"정류장 도보 {w_min:.1f}분 → 대기 {wait:.1f}분 → 버스 약 {est_bus_ride_min:.0f}분 → 하차 도보 {dest_bus_walk_min:.1f}분",
             })
         else:
             results.append({
@@ -460,7 +474,8 @@ def render_live_comparison(
                 "시간": None,
                 "비용": bus_fare,
                 "상태": "놓침",
-                "상세": f"승차 도보 {w_min:.1f}분 > 버스 도착 {bus_eta_min:.1f}분",
+                "경로": f"<b>{o_stop_txt}</b> 승차 ({bus_name}번) → <b>{d_stop_txt}</b> 하차",
+                "상세": f"승차 도보 {w_min:.1f}분 > 버스 도착 {bus_eta_min:.1f}분 (지금 걸어가면 놓침)",
             })
 
     # 2) 도보 + 지하철
@@ -469,18 +484,20 @@ def render_live_comparison(
         if sub_eta_min > 0 and w_sub_min <= sub_eta_min:
             wait = sub_eta_min - w_sub_min
             results.append({
-                "수단": f"도보 + {sub_label}",
+                "수단": f"도보 + {sub_route}",
                 "시간": round(sub_eta_min + est_sub_ride_min + dest_sub_walk_min + 1.5, 1),
                 "비용": subway_fare,
                 "상태": "탑승 가능",
-                "상세": f"역 도보 {w_sub_min:.1f}분 → 대기 {wait:.1f}분 → 열차 약 {est_sub_ride_min:.0f}분 → 하차 도보 {dest_sub_walk_min:.1f}분",
+                "경로": f"<b>{o_sub_txt}</b> 승차 ({sub_route}) → <b>{d_sub_txt}</b> 하차",
+                "상세": f"역 도보(+개찰구) {w_sub_min:.1f}분 → 대기 {wait:.1f}분 → 열차 약 {est_sub_ride_min:.0f}분 → 하차 도보 {dest_sub_walk_min:.1f}분",
             })
         else:
             results.append({
-                "수단": f"도보 + {sub_label}",
+                "수단": f"도보 + {sub_route}",
                 "시간": None,
                 "비용": subway_fare,
                 "상태": "놓침",
+                "경로": f"<b>{o_sub_txt}</b> 승차 ({sub_route}) → <b>{d_sub_txt}</b> 하차",
                 "상세": f"역 도보(+개찰구) {w_sub_min:.1f}분 > 열차 도착 {sub_eta_min:.1f}분",
             })
 
@@ -492,10 +509,11 @@ def render_live_comparison(
             transfer_wait_min = 4.0
             total_transfer_min = bus_eta_min + bus_to_sub_min + transfer_wait_min + est_sub_ride_min + dest_sub_walk_min + 1.5
             results.append({
-                "수단": f"환승 ({bus_name}번 버스 + {sub_label})",
+                "수단": f"환승 ({bus_name}번 버스 + {sub_route})",
                 "시간": round(total_transfer_min, 1),
                 "비용": transfer_fare,
                 "상태": "환승비 0원",
+                "경로": f"<b>{o_stop_txt}</b> 승차({bus_name}번) → <b>{o_sub_txt}</b> 환승({sub_route}) → <b>{d_sub_txt}</b> 하차",
                 "상세": f"버스 {bus_to_sub_min:.0f}분 → 환승 약 {transfer_wait_min:.0f}분 → 열차 약 {est_sub_ride_min:.0f}분 → 하차 도보 {dest_sub_walk_min:.1f}분",
             })
 
@@ -507,6 +525,7 @@ def render_live_comparison(
             "시간": round(ride_min + 1.0, 1),
             "비용": cost,
             "상태": "즉시 출발",
+            "경로": f"<b>{orig_name}</b> 출발 → <b>{dest_name}</b> 도착 (직행)",
             "상세": f"약 {direct_km:.1f}km 주행 {ride_min:.1f}분 · 반대 요금제 대비 {saved:,}원 절약",
         })
 
@@ -518,18 +537,20 @@ def render_live_comparison(
                     "시간": round(bus_eta_min + est_bus_ride_min + dest_bus_walk_min, 1),
                     "비용": g_cost + bus_fare,
                     "상태": "탑승 가능",
-                    "상세": f"지쿠 {g_min+1:.1f}분({g_cost:,}원) → 대기 {bus_eta_min-(g_min+1):.1f}분 → 버스 약 {est_bus_ride_min:.0f}분",
+                    "경로": f"<b>{orig_name}</b> → (지쿠) → <b>{o_stop_txt}</b> 승차({bus_name}번) → <b>{d_stop_txt}</b> 하차",
+                    "상세": f"지쿠 {g_min+1:.1f}분({g_cost:,}원) → 대기 {bus_eta_min-(g_min+1):.1f}분 → 버스 약 {est_bus_ride_min:.0f}분 → 하차 도보 {dest_bus_walk_min:.1f}분",
                 })
 
         if use_sub and sub_eta_min is not None:
             g_min, _, g_cost, _ = calc_gcoo(orig_sub_dist_km, gcoo_speed, is_night)
             if sub_eta_min > 0 and g_min + 3.0 <= sub_eta_min:
                 results.append({
-                    "수단": f"복합 (지쿠 + {sub_label})",
+                    "수단": f"복합 (지쿠 + {sub_route})",
                     "시간": round(sub_eta_min + est_sub_ride_min + dest_sub_walk_min + 1.5, 1),
                     "비용": g_cost + subway_fare,
                     "상태": "탑승 가능",
-                    "상세": f"역까지 지쿠 {g_min+1:.1f}분({g_cost:,}원) → 대기 {sub_eta_min-(g_min+3):.1f}분 → 열차 약 {est_sub_ride_min:.0f}분",
+                    "경로": f"<b>{orig_name}</b> → (지쿠) → <b>{o_sub_txt}</b> 승차({sub_route}) → <b>{d_sub_txt}</b> 하차",
+                    "상세": f"역까지 지쿠 {g_min+1:.1f}분({g_cost:,}원) → 대기 {sub_eta_min-(g_min+3):.1f}분 → 열차 약 {est_sub_ride_min:.0f}분 → 하차 도보 {dest_sub_walk_min:.1f}분",
                 })
 
     # 5) 도보 단독
@@ -539,6 +560,7 @@ def render_live_comparison(
         "시간": round(full_walk_min, 1),
         "비용": 0,
         "상태": "무료",
+        "경로": f"<b>{orig_name}</b> → <b>{dest_name}</b> (도보 직행)",
         "상세": f"내 걸음 속도({walk_speed} km/h) 기준 약 {direct_km:.1f}km",
     })
 
@@ -563,6 +585,7 @@ def render_live_comparison(
                     <span style="margin-left:8px; font-size:14px; font-weight:600; color:#2563EB;">{r['비용']:,}원</span>
                 </div>
             </div>
+            <div class="route-path">{r['경로']}</div>
             <div style="margin-top:6px; font-size:12px; color:#4B5563;">{r['상세']}</div>
         </div>
         """, unsafe_allow_html=True)
@@ -683,7 +706,8 @@ else:
 
         orig_stop_dist_km, dest_stop_dist_km, bus_ride_km = 0.35, 0.35, direct_km
         orig_sub_dist_km, dest_sub_dist_km, subway_ride_km = 0.5, 0.5, direct_km
-        orig_sub_name = ""
+        orig_stop_name, dest_stop_name = "", ""
+        orig_sub_name, dest_sub_name = "", ""
         auto_summary = []
 
         orig_stops = get_nearby_stops(tago_key, orig["lat"], orig["lon"]) if (use_bus and tago_key) else []
@@ -727,16 +751,21 @@ else:
                         ds_map = {f"{s['name']}역 ({s['dist_km']*1000:.0f}m)": s for s in dest_subs}
                         chosen_dest_sub = ds_map[st.selectbox("하차 지하철역", list(ds_map.keys()))]
                     else:
-                        st.text_input("하차 지하철역 직접 입력", placeholder="예: 신중동, 구로")
+                        manual_dest = st.text_input("하차 지하철역 직접 입력", placeholder="예: 신중동, 구로")
+                        if manual_dest.strip():
+                            dest_sub_name = manual_dest.strip().removesuffix("역")
 
         # 버스 조회 + 도착지 경유 노선 수집
         if use_bus and tago_key:
             try:
                 if chosen_orig_stop:
                     orig_stop_dist_km = max(0.05, chosen_orig_stop["_dist_km"] * 1.2)
-                    auto_summary.append(f"버스: {chosen_orig_stop.get('nodenm')} → {chosen_dest_stop.get('nodenm') if chosen_dest_stop else '도착지'}")
+                    orig_stop_name = str(chosen_orig_stop.get("nodenm", ""))
                 if chosen_dest_stop:
                     dest_stop_dist_km = max(0.05, chosen_dest_stop["_dist_km"] * 1.2)
+                    dest_stop_name = str(chosen_dest_stop.get("nodenm", ""))
+                if orig_stop_name:
+                    auto_summary.append(f"버스: {orig_stop_name} → {dest_stop_name or '도착지'}")
                 if chosen_orig_stop and chosen_dest_stop:
                     bus_ride_km = max(
                         0.2,
@@ -750,7 +779,6 @@ else:
                     stop_id = str(chosen_orig_stop["nodeid"])
                     if force_refresh or st.session_state.fetched_bus_stop_id != stop_id:
                         st.session_state.bus_cache = get_realtime_bus_arrivals(tago_key, str(chosen_orig_stop["citycode"]), stop_id)
-                        # 도착지 주변 정류장 4곳을 지나는 모든 버스 번호 수집
                         dest_routes = set()
                         for ds in dest_stops[:4]:
                             dest_routes.update(get_stop_route_numbers(tago_key, str(ds["citycode"]), str(ds["nodeid"])))
@@ -768,9 +796,11 @@ else:
             if chosen_orig_sub:
                 orig_sub_dist_km = max(0.05, chosen_orig_sub["dist_km"] * 1.2)
                 orig_sub_name = chosen_orig_sub["name"]
-                auto_summary.append(f"지하철: {orig_sub_name}역 → {chosen_dest_sub['name'] + '역' if chosen_dest_sub else '도착지'}")
             if chosen_dest_sub:
                 dest_sub_dist_km = max(0.05, chosen_dest_sub["dist_km"] * 1.2)
+                dest_sub_name = chosen_dest_sub["name"]
+            if orig_sub_name:
+                auto_summary.append(f"지하철: {orig_sub_name}역 → {dest_sub_name + '역' if dest_sub_name else '도착지'}")
             if chosen_orig_sub and chosen_dest_sub:
                 subway_ride_km = max(
                     0.5,
@@ -795,7 +825,8 @@ else:
             st.markdown(f"<div class='sub-info'>자동 연결 · {' / '.join(auto_summary)}</div>", unsafe_allow_html=True)
 
         render_live_comparison(
-            transit_mode, direct_km, bus_ride_km, orig_stop_dist_km, dest_stop_dist_km,
-            subway_ride_km, orig_sub_dist_km, dest_sub_dist_km, orig_sub_name,
+            transit_mode, orig["name"], dest["name"], direct_km,
+            bus_ride_km, orig_stop_dist_km, dest_stop_dist_km, orig_stop_name, dest_stop_name,
+            subway_ride_km, orig_sub_dist_km, dest_sub_dist_km, orig_sub_name, dest_sub_name,
             include_gcoo, direct_bus_only, walk_speed, gcoo_speed, is_night, bus_fare, subway_fare, transfer_fare
         )
