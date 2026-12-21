@@ -188,7 +188,7 @@ def get_nearby_subway_stations(lat: float, lon: float, radius_m: int = 1800):
     return sorted(seen.values(), key=lambda x: x["dist_km"])[:6]
 
 # ---------------------------------------------------------
-# TAGO 버스 API
+# TAGO 버스 API (정류장 + 경유노선 필터링 + 실시간 도착)
 # ---------------------------------------------------------
 def get_clean_key(raw_key: str) -> str:
     return urllib.parse.unquote(raw_key.strip())
@@ -230,6 +230,26 @@ def get_nearby_stops(api_key: str, lat: float, lon: float):
         s["_dist_km"] = haversine_km(lat, lon, float(s["gpslati"]), float(s["gpslong"]))
     return sorted(stops, key=lambda x: x["_dist_km"])
 
+@st.cache_data(ttl=600)
+def get_stop_route_numbers(api_key: str, city_code: str, node_id: str):
+    """특정 정류장을 경유하는 버스 번호 집합 반환"""
+    url = "https://apis.data.go.kr/1613000/BusSttnInfoInqireService/getSttnThrghRouteList"
+    params = {
+        "serviceKey": get_clean_key(api_key),
+        "cityCode": city_code,
+        "nodeid": node_id,
+        "numOfRows": 50,
+        "pageNo": 1,
+        "_type": "json",
+    }
+    try:
+        res = requests.get(url, params=params, timeout=8)
+        res.raise_for_status()
+        items = parse_tago_items(res.json())
+        return {str(it.get("routeno", "")).strip() for it in items if it.get("routeno")}
+    except Exception:
+        return set()
+
 def get_realtime_bus_arrivals(api_key: str, city_code: str, node_id: str):
     url = "https://apis.data.go.kr/1613000/ArvlInfoInqireService/getSttnAcctoArvlPrearngeInfoList"
     params = {
@@ -246,14 +266,13 @@ def get_realtime_bus_arrivals(api_key: str, city_code: str, node_id: str):
     return sorted(arrivals, key=lambda x: int(x.get("arrtime", 99999)))
 
 # ---------------------------------------------------------
-# 지하철 도착 정보 (1차: 서울열린데이터광장 sample 실시간 / 2차: 시간대별 배차간격 자동 추정)
+# 지하철 도착 정보 (1차: sample 실시간 / 2차: 배차간격 자동 추정)
 # ---------------------------------------------------------
 def get_subway_arrivals_safe(station_name: str, seoul_key: str = "sample"):
     clean_name = station_name.strip().removesuffix("역")
     if not clean_name:
         return [], "none"
 
-    # 1차: 서울열린데이터광장 실시간 API (무료 sample 키 기본 지원)
     try:
         key = seoul_key.strip() or "sample"
         limit = 5 if key.lower() == "sample" else 15
@@ -279,7 +298,6 @@ def get_subway_arrivals_safe(station_name: str, seoul_key: str = "sample"):
     except Exception:
         pass
 
-    # 2차: 실시간 API 실패 시 현재 시각 기준 배차 간격 자동 추정 (절대 오류 없음)
     now_kst = datetime.now(timezone(timedelta(hours=9)))
     hour = now_kst.hour
     is_rush = (7 <= hour <= 9) or (17 <= hour <= 20)
@@ -319,6 +337,7 @@ for key, default in [
     ("dest", None),
     ("search_mode", None),
     ("bus_cache", []),
+    ("dest_route_nos", set()),
     ("subway_cache", []),
     ("subway_source", "none"),
     ("fetched_at", None),
@@ -345,6 +364,7 @@ with st.sidebar:
     st.caption(f"버스 **{bus_fare:,}원** · 지하철 **{subway_fare:,}원** · 환승비 **0원**")
 
     st.divider()
+    direct_bus_only = st.checkbox("도착지 경유 직통 버스만 표시 (권장)", value=True)
     walk_speed = st.slider("내 걸음 속도 (km/h)", 3.0, 7.0, 4.2, 0.1)
     gcoo_speed = st.slider("지쿠 평균 속도 (km/h)", 8.0, 22.0, 14.0, 0.5)
     is_night = st.checkbox("심야 시간대 (잠금해제 1,200원)", value=False)
@@ -356,7 +376,7 @@ with st.sidebar:
 def render_live_comparison(
     transit_mode, direct_km, bus_ride_km, orig_stop_dist_km, dest_stop_dist_km,
     subway_ride_km, orig_sub_dist_km, dest_sub_dist_km, orig_sub_name,
-    include_gcoo, walk_speed, gcoo_speed, is_night, bus_fare, subway_fare, transfer_fare
+    include_gcoo, direct_bus_only, walk_speed, gcoo_speed, is_night, bus_fare, subway_fare, transfer_fare
 ):
     use_bus = transit_mode in ("지하철 + 버스", "버스 only")
     use_sub = transit_mode in ("지하철 + 버스", "지하철 only")
@@ -367,21 +387,34 @@ def render_live_comparison(
     bus_eta_min, bus_name = None, None
     sub_eta_min, sub_label = None, None
 
+    # 도착지 경유 노선으로 직통 버스 필터링
     if use_bus and st.session_state.bus_cache:
-        bus_map = {}
-        for idx, a in enumerate(st.session_state.bus_cache):
-            rem_sec = max(0, int(a.get("arrtime", 0)) - elapsed)
-            m, s_rem = divmod(rem_sec, 60)
-            t_str = f"{m}분 {s_rem:02d}초 후" if rem_sec > 0 else "곧 도착"
-            label = f"{a.get('routeno')}번 — {t_str} ({a.get('arrprevstationcnt')}정거장 전)"
-            bus_map[idx] = (label, a.get("routeno"), rem_sec / 60.0)
-        b_idx = st.selectbox(
-            "실시간 버스",
-            options=list(bus_map.keys()),
-            format_func=lambda i: bus_map[i][0],
-            key="live_bus_select",
-        )
-        _, bus_name, bus_eta_min = bus_map[b_idx]
+        dest_routes = st.session_state.dest_route_nos
+        if direct_bus_only and dest_routes:
+            filtered_buses = [
+                a for a in st.session_state.bus_cache
+                if str(a.get("routeno", "")).strip() in dest_routes
+            ]
+        else:
+            filtered_buses = st.session_state.bus_cache
+
+        if filtered_buses:
+            bus_map = {}
+            for idx, a in enumerate(filtered_buses):
+                rem_sec = max(0, int(a.get("arrtime", 0)) - elapsed)
+                m, s_rem = divmod(rem_sec, 60)
+                t_str = f"{m}분 {s_rem:02d}초 후" if rem_sec > 0 else "곧 도착"
+                label = f"{a.get('routeno')}번 — {t_str} ({a.get('arrprevstationcnt')}정거장 전)"
+                bus_map[idx] = (label, a.get("routeno"), rem_sec / 60.0)
+            b_idx = st.selectbox(
+                "실시간 직통 버스" if (direct_bus_only and dest_routes) else "실시간 버스 (전체)",
+                options=list(bus_map.keys()),
+                format_func=lambda i: bus_map[i][0],
+                key="live_bus_select",
+            )
+            _, bus_name, bus_eta_min = bus_map[b_idx]
+        else:
+            st.info("출발 정류장에서 도착지 근처로 바로 가는 직통 버스가 현재 없습니다. (지하철 또는 지쿠를 비교해 보세요)")
 
     if use_sub and st.session_state.subway_cache:
         sub_map = {}
@@ -409,7 +442,7 @@ def render_live_comparison(
     dest_bus_walk_min = (dest_stop_dist_km / walk_speed) * 60
     dest_sub_walk_min = (dest_sub_dist_km / walk_speed) * 60
 
-    # 1) 도보 + 버스
+    # 1) 도보 + 직통 버스
     if use_bus and bus_eta_min is not None:
         w_min = (orig_stop_dist_km / walk_speed) * 60
         if bus_eta_min > 0 and w_min <= bus_eta_min:
@@ -549,14 +582,14 @@ if st.session_state.search_mode in ("origin", "dest"):
 
     query = st.text_input(
         f"{target_label} 건물·장소 입력",
-        placeholder="예: 부평고등학교, 삼산월드체육관, 부평역, 롯데마트 삼산점",
+        placeholder="예: 부평고등학교, 삼산월드체육관, 부평역, 롯데백화점 중동점",
         label_visibility="collapsed",
     )
     if query.strip():
         try:
             results = search_landmarks(query.strip())
             if not results:
-                st.info("검색된 대표 건물·장소가 없습니다. 학교, 역, 마트, 아파트 이름 등으로 검색해 보세요.")
+                st.info("검색된 대표 건물·장소가 없습니다. 학교, 역, 마트, 백화점 이름 등으로 검색해 보세요.")
             else:
                 st.caption("대표 건물·장소를 선택하세요 (주변 정류장과 지하철역은 자동 연결됩니다)")
                 for idx, item in enumerate(results):
@@ -696,7 +729,7 @@ else:
                     else:
                         st.text_input("하차 지하철역 직접 입력", placeholder="예: 신중동, 구로")
 
-        # 버스 조회
+        # 버스 조회 + 도착지 경유 노선 수집
         if use_bus and tago_key:
             try:
                 if chosen_orig_stop:
@@ -712,10 +745,16 @@ else:
                             float(chosen_dest_stop["gpslati"]), float(chosen_dest_stop["gpslong"])
                         ) * 1.25
                     )
+
                 if chosen_orig_stop:
                     stop_id = str(chosen_orig_stop["nodeid"])
                     if force_refresh or st.session_state.fetched_bus_stop_id != stop_id:
                         st.session_state.bus_cache = get_realtime_bus_arrivals(tago_key, str(chosen_orig_stop["citycode"]), stop_id)
+                        # 도착지 주변 정류장 4곳을 지나는 모든 버스 번호 수집
+                        dest_routes = set()
+                        for ds in dest_stops[:4]:
+                            dest_routes.update(get_stop_route_numbers(tago_key, str(ds["citycode"]), str(ds["nodeid"])))
+                        st.session_state.dest_route_nos = dest_routes
                         st.session_state.fetched_bus_stop_id = stop_id
                         st.session_state.fetched_at = time.time()
                         st.session_state.fetched_kst = datetime.now(timezone(timedelta(hours=9))).strftime("%H:%M:%S")
@@ -724,7 +763,7 @@ else:
             except Exception as e:
                 st.warning(f"버스 조회 오류: {e}")
 
-        # 지하철 조회 (1차 sample 실시간 -> 2차 배차간격 자동 추정)
+        # 지하철 조회
         if use_sub:
             if chosen_orig_sub:
                 orig_sub_dist_km = max(0.05, chosen_orig_sub["dist_km"] * 1.2)
@@ -758,5 +797,5 @@ else:
         render_live_comparison(
             transit_mode, direct_km, bus_ride_km, orig_stop_dist_km, dest_stop_dist_km,
             subway_ride_km, orig_sub_dist_km, dest_sub_dist_km, orig_sub_name,
-            include_gcoo, walk_speed, gcoo_speed, is_night, bus_fare, subway_fare, transfer_fare
+            include_gcoo, direct_bus_only, walk_speed, gcoo_speed, is_night, bus_fare, subway_fare, transfer_fare
         )
