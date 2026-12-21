@@ -37,6 +37,11 @@ st.markdown("""
         background-color: #FEF2F2;
         color: #B91C1C;
     }
+    .sub-info {
+        font-size: 12px;
+        color: #6B7280;
+        margin-bottom: 8px;
+    }
 </style>
 """, unsafe_allow_html=True)
 
@@ -56,7 +61,7 @@ SUBWAY_FARES = {
 }
 
 # ---------------------------------------------------------
-# 유틸리티: 거리 계산 & 장소/주변 지하철역 검색(OSM)
+# 유틸리티: 거리 계산 & 대표 건물/장소 검색 (버스정류장 제외)
 # ---------------------------------------------------------
 def haversine_km(lat1, lon1, lat2, lon2):
     R = 6371.0
@@ -67,52 +72,118 @@ def haversine_km(lat1, lon1, lat2, lon2):
     return R * 2 * math.atan2(math.sqrt(a), math.sqrt(1 - a))
 
 @st.cache_data(ttl=300)
-def search_places(query: str):
+def search_landmarks(query: str):
+    """버스 정류장을 제외하고 대표 건물·시설·역 위주로 검색"""
     url = "https://nominatim.openstreetmap.org/search"
     params = {
         "q": query,
         "format": "json",
+        "addressdetails": 1,
         "countrycodes": "kr",
-        "limit": 6,
+        "limit": 12,
         "accept-language": "ko",
     }
     headers = {"User-Agent": "SmartMobilityApp/1.0"}
     res = requests.get(url, params=params, headers=headers, timeout=8)
     res.raise_for_status()
-    return res.json()
+    raw = res.json()
+
+    filtered = []
+    seen_names = set()
+    for item in raw:
+        # 버스 정류장 노드는 출발/도착 대표 건물 목록에서 제외
+        if item.get("type") in ("bus_stop", "platform") or item.get("class") == "highway":
+            continue
+        name = item.get("name") or item.get("display_name", "").split(",")[0].strip()
+        if not name:
+            continue
+
+        addr = item.get("address", {})
+        region_parts = [
+            addr.get("city") or addr.get("province") or "",
+            addr.get("borough") or addr.get("county") or addr.get("suburb") or "",
+            addr.get("quarter") or addr.get("neighbourhood") or addr.get("road") or "",
+        ]
+        short_addr = " ".join([p for p in region_parts if p]).strip()
+        if not short_addr:
+            short_addr = item.get("display_name", "")[:40]
+
+        dedup_key = f"{name}_{short_addr}"
+        if dedup_key in seen_names:
+            continue
+        seen_names.add(dedup_key)
+
+        filtered.append({
+            "name": name,
+            "addr": short_addr,
+            "lat": float(item["lat"]),
+            "lon": float(item["lon"]),
+        })
+        if len(filtered) >= 6:
+            break
+
+    return filtered
 
 @st.cache_data(ttl=300)
-def get_nearby_subway_stations(lat: float, lon: float, radius_m: int = 1500):
+def get_nearby_subway_stations(lat: float, lon: float, radius_m: int = 1800):
+    """1차 Overpass + 2차 Nominatim 백업으로 주변 지하철역 탐색"""
     query = f"""
-    [out:json][timeout:8];
-    node["railway"="station"]["name"](around:{radius_m},{lat},{lon});
-    out body;
+    [out:json][timeout:6];
+    (
+      node["railway"="station"]["name"](around:{radius_m},{lat},{lon});
+      way["railway"="station"]["name"](around:{radius_m},{lat},{lon});
+    );
+    out center;
     """
+    seen = {}
     try:
         res = requests.post(
             "https://overpass-api.de/api/interpreter",
             data={"data": query},
-            timeout=10,
+            timeout=7,
         )
         res.raise_for_status()
-        elements = res.json().get("elements", [])
-        seen = {}
-        for el in elements:
+        for el in res.json().get("elements", []):
             raw_name = el.get("tags", {}).get("name", "").strip()
-            if not raw_name:
+            e_lat = el.get("lat") or el.get("center", {}).get("lat")
+            e_lon = el.get("lon") or el.get("center", {}).get("lon")
+            if not raw_name or not e_lat or not e_lon:
                 continue
             clean_name = raw_name[:-1] if raw_name.endswith("역") and len(raw_name) > 1 else raw_name
-            dist = haversine_km(lat, lon, el["lat"], el["lon"])
+            dist = haversine_km(lat, lon, e_lat, e_lon)
             if clean_name not in seen or dist < seen[clean_name]["dist_km"]:
-                seen[clean_name] = {
-                    "name": clean_name,
-                    "lat": el["lat"],
-                    "lon": el["lon"],
-                    "dist_km": dist,
-                }
-        return sorted(seen.values(), key=lambda x: x["dist_km"])[:6]
+                seen[clean_name] = {"name": clean_name, "lat": e_lat, "lon": e_lon, "dist_km": dist}
     except Exception:
-        return []
+        pass
+
+    if not seen:
+        try:
+            d_deg = 0.018
+            url = "https://nominatim.openstreetmap.org/search"
+            params = {
+                "q": "역",
+                "format": "json",
+                "countrycodes": "kr",
+                "viewbox": f"{lon-d_deg},{lat+d_deg},{lon+d_deg},{lat-d_deg}",
+                "bounded": 1,
+                "limit": 8,
+                "accept-language": "ko",
+            }
+            res = requests.get(url, params=params, headers={"User-Agent": "SmartMobilityApp/1.0"}, timeout=7)
+            res.raise_for_status()
+            for item in res.json():
+                raw_name = item.get("display_name", "").split(",")[0].strip()
+                if not raw_name.endswith("역"):
+                    continue
+                clean_name = raw_name[:-1]
+                e_lat, e_lon = float(item["lat"]), float(item["lon"])
+                dist = haversine_km(lat, lon, e_lat, e_lon)
+                if clean_name not in seen or dist < seen[clean_name]["dist_km"]:
+                    seen[clean_name] = {"name": clean_name, "lat": e_lat, "lon": e_lon, "dist_km": dist}
+        except Exception:
+            pass
+
+    return sorted(seen.values(), key=lambda x: x["dist_km"])[:6]
 
 # ---------------------------------------------------------
 # TAGO 공통 파서 + 버스/지하철 API
@@ -152,7 +223,11 @@ def get_nearby_stops(api_key: str, lat: float, lon: float):
     }
     res = requests.get(url, params=params, timeout=10)
     res.raise_for_status()
-    return parse_tago_items(res.json())
+    stops = parse_tago_items(res.json())
+    # 거리순 정렬
+    for s in stops:
+        s["_dist_km"] = haversine_km(lat, lon, float(s["gpslati"]), float(s["gpslong"]))
+    return sorted(stops, key=lambda x: x["_dist_km"])
 
 def get_realtime_bus_arrivals(api_key: str, city_code: str, node_id: str):
     url = "https://apis.data.go.kr/1613000/ArvlInfoInqireService/getSttnAcctoArvlPrearngeInfoList"
@@ -271,7 +346,7 @@ for key, default in [
     if key not in st.session_state:
         st.session_state[key] = default
 
-# 사이드바: 설정
+# 사이드바: 개인 설정
 with st.sidebar:
     st.subheader("API 설정")
     default_tago = st.secrets.get("TAGO_API_KEY", "") if hasattr(st, "secrets") else ""
@@ -281,7 +356,7 @@ with st.sidebar:
     fare_type = st.radio("대중교통 요금 유형 (교통카드)", list(BUS_FARES.keys()), index=1)
     bus_fare = BUS_FARES[fare_type]
     subway_fare = SUBWAY_FARES[fare_type]
-    transfer_fare = max(bus_fare, subway_fare)  # 환승비 0원 (기본요금 중 높은 쪽 1회)
+    transfer_fare = max(bus_fare, subway_fare)
     st.caption(f"버스 **{bus_fare:,}원** · 지하철 **{subway_fare:,}원** · 환승비 **0원**")
 
     st.divider()
@@ -391,12 +466,12 @@ def render_live_comparison(
                 "상세": f"역 도보(+개찰구) {w_sub_min:.1f}분 > 열차 출발 {sub_eta_min:.1f}분",
             })
 
-    # 3) 버스 + 지하철 환승 (지하철 + 버스 모드일 때, 환승비 0원)
+    # 3) 버스 + 지하철 환승 (환승비 0원)
     if transit_mode == "지하철 + 버스" and bus_eta_min is not None and sub_eta_min is not None:
         w_min = (orig_stop_dist_km / walk_speed) * 60
         if bus_eta_min > 0 and w_min <= bus_eta_min:
             bus_to_sub_min = max(2.0, (orig_sub_dist_km / 18.0) * 60)
-            transfer_wait_min = 4.0  # 환승 이동 및 대기 추정
+            transfer_wait_min = 4.0
             total_transfer_min = bus_eta_min + bus_to_sub_min + transfer_wait_min + est_sub_ride_min + dest_sub_walk_min + 1.5
             results.append({
                 "수단": f"환승 ({bus_name}번 버스 + {sub_label})",
@@ -475,7 +550,7 @@ def render_live_comparison(
         """, unsafe_allow_html=True)
 
 # ---------------------------------------------------------
-# 화면 3: 출발지 / 도착지 검색 화면
+# 화면 3: 출발지 / 도착지 대표 건물·장소 검색 화면
 # ---------------------------------------------------------
 if st.session_state.search_mode in ("origin", "dest"):
     target_label = "출발지" if st.session_state.search_mode == "origin" else "도착지"
@@ -485,28 +560,26 @@ if st.session_state.search_mode in ("origin", "dest"):
             st.session_state.search_mode = None
             st.rerun()
     with col_title:
-        st.subheader(f"{target_label} 검색")
+        st.subheader(f"{target_label} 대표 건물 검색")
 
     query = st.text_input(
-        f"{target_label} 입력",
-        placeholder="예: 부평역, 삼산체육관, 부평고등학교",
+        f"{target_label} 건물·장소 입력",
+        placeholder="예: 부평고등학교, 삼산월드체육관, 부평역, 롯데마트 삼산점",
         label_visibility="collapsed",
     )
     if query.strip():
         try:
-            results = search_places(query.strip())
+            results = search_landmarks(query.strip())
             if not results:
-                st.info("관련 검색어가 없습니다.")
+                st.info("검색된 대표 건물·장소가 없습니다. 학교, 역, 마트, 아파트 이름 등으로 검색해 보세요.")
             else:
-                st.caption("관련 검색어 중 선택하세요")
+                st.caption("대표 건물·장소를 선택하세요 (주변 정류장과 지하철역은 자동 연결됩니다)")
                 for idx, item in enumerate(results):
-                    short_name = item.get("display_name", "").split(",")[0]
-                    full_addr = item.get("display_name", "")
-                    if st.button(f"{short_name}\n({full_addr[:42]}...)", key=f"res_{idx}", use_container_width=True):
+                    if st.button(f"{item['name']}\n{item['addr']}", key=f"res_{idx}", use_container_width=True):
                         st.session_state[st.session_state.search_mode] = {
-                            "name": short_name,
-                            "lat": float(item["lat"]),
-                            "lon": float(item["lon"]),
+                            "name": item["name"],
+                            "lat": item["lat"],
+                            "lon": item["lon"],
                         }
                         st.session_state.search_mode = None
                         st.session_state.fetched_bus_stop_id = None
@@ -539,8 +612,8 @@ else:
                     st.session_state.fetched_subway_name = None
                     st.rerun()
         else:
-            orig_text = f"출발지 : {st.session_state.origin['name']}" if st.session_state.origin else "출발지 입력"
-            dest_text = f"도착지 : {st.session_state.dest['name']}" if st.session_state.dest else "도착지 입력"
+            orig_text = f"출발지 : {st.session_state.origin['name']}" if st.session_state.origin else "출발지 대표 건물 입력"
+            dest_text = f"도착지 : {st.session_state.dest['name']}" if st.session_state.dest else "도착지 대표 건물 입력"
             if st.button(orig_text, use_container_width=True):
                 st.session_state.search_mode = "origin"
                 st.rerun()
@@ -548,6 +621,7 @@ else:
                 st.session_state.search_mode = "dest"
                 st.rerun()
 
+    # 화면 1: 지도 표시
     if not both_ready:
         points = []
         if st.session_state.origin:
@@ -557,12 +631,13 @@ else:
         if not points:
             points = [{"lat": 37.5070, "lon": 126.7218}]
         st.map(pd.DataFrame(points), zoom=13)
-        st.caption("출발지와 도착지를 모두 입력하면 실시간 이동 비교 결과가 표시됩니다.")
+        st.caption("출발지와 도착지의 대표 건물을 선택하면 주변 버스·지하철·지쿠를 자동 비교합니다.")
+
+    # 화면 2: 실행결과창
     else:
         orig, dest = st.session_state.origin, st.session_state.dest
         direct_km = max(0.2, haversine_km(orig["lat"], orig["lon"], dest["lat"], dest["lon"]) * 1.25)
 
-        # 대중교통 이용 방식 선택 (지하철+버스 / 버스 only / 지하철 only)
         transit_mode = st.radio(
             "대중교통 설정",
             ["지하철 + 버스", "버스 only", "지하철 only"],
@@ -594,35 +669,69 @@ else:
         orig_stop_dist_km, dest_stop_dist_km, bus_ride_km = 0.35, 0.35, direct_km
         orig_sub_dist_km, dest_sub_dist_km, subway_ride_km = 0.5, 0.5, direct_km
         orig_sub_name = ""
+        auto_summary = []
 
         if tago_key:
-            # 1) 버스 승·하차 정류장 조회
-            if use_bus:
-                try:
-                    orig_stops = get_nearby_stops(tago_key, orig["lat"], orig["lon"])
-                    dest_stops = get_nearby_stops(tago_key, dest["lat"], dest["lon"])
-                    chosen_orig_stop, chosen_dest_stop = None, None
+            orig_stops = get_nearby_stops(tago_key, orig["lat"], orig["lon"]) if use_bus else []
+            dest_stops = get_nearby_stops(tago_key, dest["lat"], dest["lon"]) if use_bus else []
+            orig_subs = get_nearby_subway_stations(orig["lat"], orig["lon"]) if use_sub else []
+            dest_subs = get_nearby_subway_stations(dest["lat"], dest["lon"]) if use_sub else []
 
+            chosen_orig_stop = orig_stops[0] if orig_stops else None
+            chosen_dest_stop = dest_stops[0] if dest_stops else None
+            chosen_orig_sub = orig_subs[0] if orig_subs else None
+            chosen_dest_sub = dest_subs[0] if dest_subs else None
+
+            # 정류장·지하철역은 자동 선택하되, 필요할 때만 펼쳐서 변경 가능
+            with st.expander("승·하차 정류장 / 지하철역 변경 (자동 선택됨)", expanded=False):
+                if use_bus:
                     c_s1, c_s2 = st.columns(2)
                     with c_s1:
                         if orig_stops:
-                            o_map = {
-                                f"{s.get('nodenm')} ({haversine_km(orig['lat'], orig['lon'], float(s['gpslati']), float(s['gpslong']))*1000:.0f}m)": s
-                                for s in orig_stops
-                            }
+                            o_map = {f"{s.get('nodenm')} ({s['_dist_km']*1000:.0f}m)": s for s in orig_stops}
                             chosen_orig_stop = o_map[st.selectbox("승차 정류장", list(o_map.keys()))]
-                            orig_stop_dist_km = max(0.05, haversine_km(orig["lat"], orig["lon"], float(chosen_orig_stop["gpslati"]), float(chosen_orig_stop["gpslong"])) * 1.2)
+                        else:
+                            st.caption("출발지 주변 정류장 없음")
                     with c_s2:
                         if dest_stops:
-                            d_map = {
-                                f"{s.get('nodenm')} ({haversine_km(dest['lat'], dest['lon'], float(s['gpslati']), float(s['gpslong']))*1000:.0f}m)": s
-                                for s in dest_stops
-                            }
+                            d_map = {f"{s.get('nodenm')} ({s['_dist_km']*1000:.0f}m)": s for s in dest_stops}
                             chosen_dest_stop = d_map[st.selectbox("하차 정류장", list(d_map.keys()))]
-                            dest_stop_dist_km = max(0.05, haversine_km(dest["lat"], dest["lon"], float(chosen_dest_stop["gpslati"]), float(chosen_dest_stop["gpslong"])) * 1.2)
+                        else:
+                            st.caption("도착지 주변 정류장 없음")
 
+                if use_sub:
+                    c_sub1, c_sub2 = st.columns(2)
+                    with c_sub1:
+                        if orig_subs:
+                            os_map = {f"{s['name']}역 ({s['dist_km']*1000:.0f}m)": s for s in orig_subs}
+                            chosen_orig_sub = os_map[st.selectbox("승차 지하철역", list(os_map.keys()))]
+                        else:
+                            manual_orig = st.text_input("승차 지하철역 직접 입력", placeholder="예: 부평, 삼산체육관")
+                            if manual_orig.strip():
+                                orig_sub_name = manual_orig.strip().removesuffix("역")
+                    with c_sub2:
+                        if dest_subs:
+                            ds_map = {f"{s['name']}역 ({s['dist_km']*1000:.0f}m)": s for s in dest_subs}
+                            chosen_dest_sub = ds_map[st.selectbox("하차 지하철역", list(ds_map.keys()))]
+                        else:
+                            st.text_input("하차 지하철역 직접 입력", placeholder="예: 구로, 신도림")
+
+            # 버스 거리 및 실시간 도착 조회
+            if use_bus:
+                try:
+                    if chosen_orig_stop:
+                        orig_stop_dist_km = max(0.05, chosen_orig_stop["_dist_km"] * 1.2)
+                        auto_summary.append(f"버스: {chosen_orig_stop.get('nodenm')} → {chosen_dest_stop.get('nodenm') if chosen_dest_stop else '도착지'}")
+                    if chosen_dest_stop:
+                        dest_stop_dist_km = max(0.05, chosen_dest_stop["_dist_km"] * 1.2)
                     if chosen_orig_stop and chosen_dest_stop:
-                        bus_ride_km = max(0.2, haversine_km(float(chosen_orig_stop["gpslati"]), float(chosen_orig_stop["gpslong"]), float(chosen_dest_stop["gpslati"]), float(chosen_dest_stop["gpslong"])) * 1.25)
+                        bus_ride_km = max(
+                            0.2,
+                            haversine_km(
+                                float(chosen_orig_stop["gpslati"]), float(chosen_orig_stop["gpslong"]),
+                                float(chosen_dest_stop["gpslati"]), float(chosen_dest_stop["gpslong"])
+                            ) * 1.25
+                        )
 
                     if chosen_orig_stop:
                         stop_id = str(chosen_orig_stop["nodeid"])
@@ -636,40 +745,37 @@ else:
                 except Exception as e:
                     st.warning(f"버스 조회 오류: {e}")
 
-            # 2) 지하철 승·하차역 조회
+            # 지하철 거리 및 시간표 조회
             if use_sub:
-                orig_subs = get_nearby_subway_stations(orig["lat"], orig["lon"])
-                dest_subs = get_nearby_subway_stations(dest["lat"], dest["lon"])
-                chosen_orig_sub, chosen_dest_sub = None, None
+                if chosen_orig_sub:
+                    orig_sub_dist_km = max(0.05, chosen_orig_sub["dist_km"] * 1.2)
+                    orig_sub_name = chosen_orig_sub["name"]
+                    auto_summary.append(f"지하철: {orig_sub_name}역 → {chosen_dest_sub['name'] + '역' if chosen_dest_sub else '도착지'}")
+                if chosen_dest_sub:
+                    dest_sub_dist_km = max(0.05, chosen_dest_sub["dist_km"] * 1.2)
+                if chosen_orig_sub and chosen_dest_sub:
+                    subway_ride_km = max(
+                        0.5,
+                        haversine_km(
+                            chosen_orig_sub["lat"], chosen_orig_sub["lon"],
+                            chosen_dest_sub["lat"], chosen_dest_sub["lon"]
+                        ) * 1.15
+                    )
 
-                if orig_subs or dest_subs:
-                    c_sub1, c_sub2 = st.columns(2)
-                    with c_sub1:
-                        if orig_subs:
-                            os_map = {f"{s['name']}역 ({s['dist_km']*1000:.0f}m)": s for s in orig_subs}
-                            chosen_orig_sub = os_map[st.selectbox("승차 지하철역", list(os_map.keys()))]
-                            orig_sub_dist_km = max(0.05, chosen_orig_sub["dist_km"] * 1.2)
-                            orig_sub_name = chosen_orig_sub["name"]
-                    with c_sub2:
-                        if dest_subs:
-                            ds_map = {f"{s['name']}역 ({s['dist_km']*1000:.0f}m)": s for s in dest_subs}
-                            chosen_dest_sub = ds_map[st.selectbox("하차 지하철역", list(ds_map.keys()))]
-                            dest_sub_dist_km = max(0.05, chosen_dest_sub["dist_km"] * 1.2)
-
-                    if chosen_orig_sub and chosen_dest_sub:
-                        subway_ride_km = max(0.5, haversine_km(chosen_orig_sub["lat"], chosen_orig_sub["lon"], chosen_dest_sub["lat"], chosen_dest_sub["lon"]) * 1.15)
-
-                    if chosen_orig_sub:
-                        try:
-                            if force_refresh or st.session_state.fetched_subway_name != orig_sub_name:
-                                st.session_state.subway_cache = get_tago_subway_upcoming(tago_key, orig_sub_name)
-                                st.session_state.fetched_subway_name = orig_sub_name
-                                st.session_state.fetched_at = time.time()
-                                st.session_state.fetched_kst = datetime.now(timezone(timedelta(hours=9))).strftime("%H:%M:%S")
-                        except Exception as e:
-                            st.warning(f"지하철 조회 오류: {e}")
+                if orig_sub_name:
+                    try:
+                        if force_refresh or st.session_state.fetched_subway_name != orig_sub_name:
+                            st.session_state.subway_cache = get_tago_subway_upcoming(tago_key, orig_sub_name)
+                            st.session_state.fetched_subway_name = orig_sub_name
+                            st.session_state.fetched_at = time.time()
+                            st.session_state.fetched_kst = datetime.now(timezone(timedelta(hours=9))).strftime("%H:%M:%S")
+                    except Exception as e:
+                        st.warning(f"지하철 조회 오류: {e}")
                 else:
                     st.session_state.subway_cache = []
+
+            if auto_summary:
+                st.markdown(f"<div class='sub-info'>자동 연결 · {' / '.join(auto_summary)}</div>", unsafe_allow_html=True)
         else:
             st.warning("사이드바 또는 Secrets에 TAGO 인증키를 넣어주세요.")
 
